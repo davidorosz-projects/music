@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Audio remix processor:
-- Separates vocals from instruments using demucs
-- Applies subtle pitch/EQ changes to instruments
+- Removes vocals via mid-side stereo cancellation (works on center-panned vocals)
+- Applies subtle pitch shift and EQ to instruments
 - Trims output to 30 seconds
 """
 
@@ -11,12 +11,12 @@ import sys
 import os
 
 
-def run(cmd):
+def run(cmd, check=True):
     result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-    if result.returncode != 0:
-        print(result.stderr)
+    if check and result.returncode != 0:
+        print("STDERR:", result.stderr)
         sys.exit(1)
-    return result.stdout
+    return result.stdout, result.stderr
 
 
 def process(input_file: str, output_file: str = "output_30s.mp3", trim_start: float = 0.0):
@@ -24,25 +24,41 @@ def process(input_file: str, output_file: str = "output_30s.mp3", trim_start: fl
         print(f"File not found: {input_file}")
         sys.exit(1)
 
-    print("Step 1: Separating vocals and instruments with demucs...")
-    run(f'python3 -m demucs --two-stems=vocals "{input_file}" -o demucs_out')
+    print("Processing:", input_file)
 
-    base = os.path.splitext(os.path.basename(input_file))[0]
-    no_vocals = f"demucs_out/htdemucs/{base}/no_vocals.wav"
+    # Step 1: Probe duration
+    out, _ = run(
+        f'ffprobe -v error -show_entries format=duration '
+        f'-of default=noprint_wrappers=1:nokey=1 "{input_file}"'
+    )
+    duration = float(out.strip())
+    print(f"Source duration: {duration:.1f}s")
 
-    if not os.path.exists(no_vocals):
-        print(f"Expected separated file not found: {no_vocals}")
-        sys.exit(1)
+    if trim_start + 30 > duration:
+        trim_start = max(0.0, duration - 30)
+        print(f"Adjusted start to {trim_start:.1f}s to fit 30s window")
 
-    print("Step 2: Applying subtle pitch shift (+15 cents) and EQ...")
-    run(
-        f'ffmpeg -y -i "{no_vocals}" '
-        f'-af "asetrate=44100*1.009,aresample=44100,equalizer=f=200:width_type=o:width=2:g=1.5" '
-        f'-t 30 -ss {trim_start} '
+    # Step 2: Vocal removal (center-channel cancellation) + pitch shift + EQ + trim
+    # - pan=stereo|c0=FL-FR|c1=FR-FL  → subtracts center (vocals) from both channels
+    # - asetrate trick shifts pitch by ~0.9% (~+15 cents) without duration change
+    # - equalizer boosts 200Hz slightly for warmth after vocal removal
+    filter_chain = (
+        "pan=stereo|c0=FL-FR|c1=FR-FL,"          # remove center-panned vocals
+        "asetrate=44100*1.009,aresample=44100,"   # pitch shift +~15 cents
+        "equalizer=f=200:width_type=o:width=2:g=1.5,"  # subtle EQ warmth
+        "equalizer=f=8000:width_type=o:width=2:g=1.0"  # slight high-end air
+    )
+
+    cmd = (
+        f'ffmpeg -y -i "{input_file}" '
+        f'-ss {trim_start} -t 30 '
+        f'-af "{filter_chain}" '
         f'-codec:a libmp3lame -q:a 2 "{output_file}"'
     )
 
-    print(f"Done: {output_file}")
+    print("Removing vocals, adjusting pitch/EQ, trimming to 30s...")
+    run(cmd)
+    print(f"\nDone! Output: {output_file}")
 
 
 if __name__ == "__main__":
